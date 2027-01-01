@@ -1,0 +1,327 @@
+package com.motarjama.app.core.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.motarjama.app.core.audio.AudioCaptureManager
+import com.motarjama.app.core.audio.AudioUtils
+import com.motarjama.app.core.network.MotarjamaWebSocketManager
+import com.motarjama.app.data.repository.DubbingSessionRepository
+import com.motarjama.app.data.repository.UserPreferencesRepository
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+class AudioDubbingForegroundService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "motarjama_dubbing_channel"
+        private const val NOTIFICATION_ID = 101
+
+        const val ACTION_START = "ACTION_START"
+        const val ACTION_STOP = "ACTION_STOP"
+        const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
+        const val EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA"
+        private const val TAG = "DubbingService"
+
+        // Delegated to DubbingSessionRepository for backward compatibility
+        val isRunning: StateFlow<Boolean> get() = DubbingSessionRepository.isDubbingRunning
+        val audioAmplitude: StateFlow<Float> get() = DubbingSessionRepository.audioAmplitude
+    }
+
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Unhandled exception in serviceScope", throwable)
+    }
+
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + coroutineExceptionHandler)
+
+    private var mediaProjection: MediaProjection? = null
+    private var audioCaptureManager: AudioCaptureManager? = null
+    private var webSocketManager: MotarjamaWebSocketManager? = null
+    private var deadSilenceChunks = 0
+    private var settingsObservationJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action
+
+        when (action) {
+            ACTION_START -> {
+                val notification = createNotification()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    }
+                    startForeground(NOTIFICATION_ID, notification, serviceType)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+
+                if (resultCode != 0 && data != null) {
+                    startDubbing(resultCode, data)
+                }
+            }
+            ACTION_STOP -> {
+                stopDubbing()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+
+        return START_NOT_STICKY
+    }
+
+    private fun startDubbing(resultCode: Int, data: Intent) {
+        DubbingSessionRepository.setDubbingRunning(true)
+        DubbingSessionRepository.setConnectionStatus("Initializing...")
+        DubbingSessionRepository.clearSubtitle()
+        OverlayWidgetService.clearCaptions()
+
+        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = projectionManager.getMediaProjection(resultCode, data)
+        if (projection == null) {
+            Log.e(TAG, "Failed to get MediaProjection! ResultCode: $resultCode")
+            DubbingSessionRepository.setConnectionStatus("Capture Denied")
+            DubbingSessionRepository.setDubbingRunning(false)
+            return
+        }
+
+        // CRITICAL FOR ANDROID 14 (API 34): Register MediaProjection.Callback before starting capture
+        val projectionCallback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                Log.d(TAG, "MediaProjection stopped by system")
+                serviceScope.launch(Dispatchers.Main) {
+                    try {
+                        stopDubbing()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error stopping dubbing from projection callback", e)
+                    }
+                }
+            }
+        }
+        projection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+        mediaProjection = projection
+
+        serviceScope.launch {
+            try {
+                val repository = UserPreferencesRepository(applicationContext)
+
+                val apiKey = repository.apiKeyFlow.first()
+                val targetLang = repository.targetLangFlow.first()
+                val targetDialect = repository.targetDialectFlow.first()
+                val dubbingMode = UserPreferencesRepository.MODE_SUBTITLE_ONLY
+                val geminiModel = repository.geminiModelFlow.first()
+                val audioChunkSizeMs = repository.audioChunkSizeMsFlow.first()
+                val maximumLatencyQueueMs = repository.maximumLatencyQueueMsFlow.first()
+                // Pure raw 16kHz PCM audio: no enhancer filters enabled for maximum accuracy.
+
+                // Subtitles-only mode (no dubbed voice playback)
+                DubbingSessionRepository.setShowDualSubtitles(false)
+
+                val okHttpClient = OkHttpClient.Builder()
+                    .pingInterval(15, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(true)
+                    .build()
+
+                webSocketManager = MotarjamaWebSocketManager(okHttpClient)
+                webSocketManager?.setMaximumLatencyQueueMs(maximumLatencyQueueMs)
+
+                webSocketManager?.onStatusChanged = { status ->
+                    DubbingSessionRepository.setConnectionStatus(status)
+                }
+
+                webSocketManager?.onTextMessageReceived = { textDelta ->
+                    DubbingSessionRepository.appendSubtitleText(textDelta)
+                    OverlayWidgetService.appendOutput(textDelta)
+                }
+
+                webSocketManager?.onSourceTextReceived = { sourceChunk ->
+                    DubbingSessionRepository.appendSourceSubtitleText(sourceChunk)
+                    OverlayWidgetService.appendInput(sourceChunk)
+                }
+
+                webSocketManager?.onTurnComplete = {
+                    DubbingSessionRepository.onTurnComplete()
+                }
+
+                // Voice dubbing disabled — ignore any incoming audio chunks
+                webSocketManager?.onBinaryMessageReceived = null
+
+                webSocketManager?.connect(
+                    apiKey = apiKey,
+                    sourceLang = "",
+                    targetLang = targetLang,
+                    voicePersona = "Kore",
+                    dubbingMode = dubbingMode,
+                    targetDialect = targetDialect,
+                    geminiModel = geminiModel
+                )
+
+                // Dynamic observation for audio controls and settings
+                settingsObservationJob?.cancel()
+                settingsObservationJob = serviceScope.launch {
+                    // 1. Reactive maximum latency queue setting
+                    launch {
+                        repository.maximumLatencyQueueMsFlow.collect { value ->
+                            webSocketManager?.setMaximumLatencyQueueMs(value)
+                        }
+                    }
+
+                    // 6. Reconnect WebSocket ONLY when target language, dialect, or Gemini model genuinely changes
+                    launch {
+                        var activeLang = targetLang
+                        var activeDialect = targetDialect
+                        var activeModel = geminiModel
+                        kotlinx.coroutines.flow.combine(
+                            repository.targetLangFlow,
+                            repository.targetDialectFlow,
+                            repository.geminiModelFlow
+                        ) { lang, dialect, model -> Triple(lang, dialect, model) }.collect { (newLang, newDialect, newModel) ->
+                            if (newLang != activeLang || newDialect != activeDialect || newModel != activeModel) {
+                                activeLang = newLang
+                                activeDialect = newDialect
+                                activeModel = newModel
+                                val currentKey = repository.apiKeyFlow.first()
+                                webSocketManager?.disconnect()
+                                webSocketManager?.connect(
+                                    apiKey = currentKey,
+                                    sourceLang = "",
+                                    targetLang = newLang,
+                                    voicePersona = "Kore",
+                                    dubbingMode = UserPreferencesRepository.MODE_SUBTITLE_ONLY,
+                                    targetDialect = newDialect,
+                                    geminiModel = newModel
+                                )
+                            }
+                        }
+                    }
+                }
+
+                audioCaptureManager = AudioCaptureManager()
+                val appUid = applicationInfo.uid
+
+                deadSilenceChunks = 0
+                mediaProjection?.let { projection ->
+                    audioCaptureManager?.startCapture(projection, appUid, audioChunkSizeMs) { pcmData ->
+                        // Process RMS and smoothed amplitude via decoupled AudioUtils
+                        val currentAmp = DubbingSessionRepository.audioAmplitude.value
+                        val newAmp = AudioUtils.processPcmAmplitude(pcmData, currentAmp)
+
+                        // Pause sending ONLY during sustained dead digital silence (never cuts whispers or speech)
+                        if (newAmp < 0.002f) {
+                            deadSilenceChunks++
+                        } else {
+                            deadSilenceChunks = 0
+                        }
+                        if (deadSilenceChunks <= 10) {
+                            webSocketManager?.sendAudioData(pcmData)
+                        }
+                        DubbingSessionRepository.setAudioAmplitude(newAmp)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error during dubbing session startup", e)
+                DubbingSessionRepository.setConnectionStatus("Error: ${e.message}")
+            }
+        }
+    }
+
+    private fun stopDubbing() {
+        DubbingSessionRepository.resetSession()
+
+        audioCaptureManager?.stopCapture()
+        audioCaptureManager = null
+
+
+        webSocketManager?.disconnect()
+        webSocketManager = null
+
+
+        settingsObservationJob?.cancel()
+        settingsObservationJob = null
+
+        mediaProjection?.stop()
+        mediaProjection = null
+    }
+
+    override fun onBind(intent: Intent?): IBinder? {
+        return null
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (DubbingSessionRepository.isDubbingRunning.value) {
+            stopDubbing()
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val name = "Live Dubbing Service"
+            val descriptionText = "Capturing and streaming audio for dubbing"
+            val importance = NotificationManager.IMPORTANCE_LOW
+            val channel = NotificationChannel(CHANNEL_ID, name, importance).apply {
+                description = descriptionText
+            }
+            val notificationManager: NotificationManager =
+                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun createNotification(): Notification {
+        val intent = Intent(this, com.motarjama.app.MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = android.app.PendingIntent.getActivity(
+            this, 0, intent, android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = Intent(this, AudioDubbingForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = android.app.PendingIntent.getService(
+            this, 1, stopIntent, android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("مترجمه")
+            .setContentText("الترجمة والدبلجة تعملان")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(pendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopPendingIntent)
+            .setOngoing(true)
+            .build()
+        }
+}
